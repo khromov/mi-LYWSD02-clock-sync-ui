@@ -13,6 +13,12 @@ Set the time, time zone and temperature unit on your Xiaomi LYWSD02 / LYWSD02MMC
 
 It uses Web Bluetooth, so you'll need Chrome or Edge on desktop or Android. If a clock won't show up, the app's Troubleshooting section has you covered, all the way to a factory reset.
 
+## Languages
+
+The interface is available in English and Simplified Chinese. The language menu remembers your choice in this browser. On your first visit the app uses a supported browser language, with English as the fallback.
+
+To add a language, add a JSON catalog in `src/locales/` and register it in `src/lib/i18n.js`. Keep interpolation variables such as `{{name}}` and add the plural forms required by the new locale.
+
 ## Good to know
 
 - **Daylight saving time:** the clock keeps the offset it was given, so sync again after the clocks change.

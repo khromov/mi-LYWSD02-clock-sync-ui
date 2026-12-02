@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import {
     CELSIUS,
+    ClockTimeoutError,
     FAHRENHEIT,
     getRememberedClocks,
     isBluetoothSupported,
@@ -11,12 +12,15 @@
     writeUnit,
   } from './lib/lywsd02.js'
   import Icon from './lib/Icon.svelte'
+  import { defaultLocale, getPreferredLocale, getTranslator, locales, savePreferredLocale } from './lib/i18n.js'
   import { loadClocks, saveClocks } from './lib/savedClocks.js'
   import { formatOffset, getLocalTimeZone, getOffsetMinutes, groupTimeZones } from './lib/timezones.js'
 
   // The page is prerendered at build time, so anything that depends on the visitor's browser
   // (Bluetooth support, time zone, current time, saved clocks) starts out neutral and is filled
   // in on mount. That keeps the first client render identical to the prerendered HTML.
+  let locale = $state(defaultLocale)
+  const t = $derived(getTranslator(locale))
   let supported = $state(true)
   let localTimeZone = $state(null)
   let timeZoneGroups = $state([])
@@ -39,9 +43,9 @@
     const shifted = new Date(now.getTime() + offsetMinutes * 60 * 1000)
     return `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`
   })
-  const clocksLabel = $derived(`${selectedClocks.length} clock${selectedClocks.length === 1 ? '' : 's'}`)
 
   onMount(async () => {
+    locale = getPreferredLocale()
     supported = isBluetoothSupported()
     localTimeZone = chosenZone = getLocalTimeZone()
     timeZoneGroups = groupTimeZones([localTimeZone])
@@ -56,7 +60,7 @@
     }
     const remembered = clocks.filter((clock) => clock.device)
     if (remembered.length > 0) {
-      await runOn(remembered, 'Reconnecting', refresh)
+      await runOn(remembered, 'reconnecting', refresh)
     }
   })
 
@@ -70,6 +74,15 @@
     return () => clearInterval(timer)
   })
 
+  $effect(() => {
+    document.documentElement.lang = locale
+  })
+
+  function changeLocale(event) {
+    locale = event.currentTarget.value
+    savePreferredLocale(locale)
+  }
+
   /** Keeps the activity log scrolled to the newest entry. */
   function followLog(el) {
     logs.length
@@ -80,17 +93,26 @@
     return String(n).padStart(2, '0')
   }
 
-  function log(message) {
-    console.log(message)
-    logs.push({ time: new Date().toLocaleTimeString(), message: String(message) })
+  function log(message, clock) {
+    const entry = { ...message, timestamp: Date.now() }
+    if (clock) entry.clock = { number: clock.number, nickname: clock.nickname }
+    console.log(formatMessage(entry))
+    logs.push(entry)
+  }
+
+  function formatMessage({ key, values, at, clock }) {
+    const message = t(key, at === undefined ? values : { time: formatWhen(at) })
+    return clock ? t('activity_message', { name: clockName(clock), message }) : message
   }
 
   function errorMessage(error) {
-    return error?.message || String(error)
+    return error instanceof ClockTimeoutError
+      ? { key: error.messageKey }
+      : { key: 'bluetooth_error', values: { detail: error?.message || String(error) } }
   }
 
   function clockName(clock) {
-    return clock.nickname?.trim() || `Clock ${clock.number}`
+    return clock.nickname?.trim() || t('clock_name', { number: clock.number })
   }
 
   function formatTemperature(celsius, clockUnit) {
@@ -100,19 +122,27 @@
   function formatWhen(timestamp) {
     const date = new Date(timestamp)
     return date.toDateString() === new Date().toDateString()
-      ? date.toLocaleTimeString([], { timeStyle: 'short' })
-      : date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+      ? date.toLocaleTimeString(locale, { timeStyle: 'short' })
+      : date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })
   }
 
   /** How far the time on the clock is from the selected time zone. */
   function formatDrift(seconds) {
     const abs = Math.abs(seconds)
-    const direction = seconds > 0 ? 'ahead' : 'behind'
-    if (abs < 5) return 'On time'
-    if (abs < 60) return `${abs} s ${direction}`
+    if (abs < 5) return t('on_time')
+    const formatUnit = (value, unit) =>
+      new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'short' }).format(value)
     const minutes = Math.round(abs / 60)
     const hours = Math.floor(minutes / 60)
-    return `${hours ? `${hours} h ` : ''}${minutes % 60 ? `${minutes % 60} min ` : ''}${direction}`
+    const parts = []
+    if (abs < 60) {
+      parts.push(formatUnit(abs, 'second'))
+    } else {
+      if (hours) parts.push(formatUnit(hours, 'hour'))
+      if (minutes % 60) parts.push(formatUnit(minutes % 60, 'minute'))
+    }
+    const duration = new Intl.ListFormat(locale, { type: 'unit', style: 'short' }).format(parts)
+    return t(seconds > 0 ? 'clock_ahead' : 'clock_behind', { duration })
   }
 
   function createClock() {
@@ -156,8 +186,10 @@
     }
 
     busy = connecting = true
-    if (target) target.status = { type: 'busy', text: 'Connecting…' }
-    log(`Connecting to ${device.name || 'device'}…`)
+    if (target) target.status = { type: 'busy', key: 'connecting' }
+    log(device.name
+      ? { key: 'connecting_to', values: { name: device.name } }
+      : { key: 'connecting' })
 
     let reading = null
     let failure = null
@@ -177,24 +209,25 @@
 
     if (target && target !== clock) {
       target.status = null
-      log(`That was ${clockName(clock)}, not ${clockName(target)}.`)
+      log({ key: 'different_clock', values: { name: clockName(clock), expected: clockName(target) } })
     }
 
     clock.device = device
     clock.deviceId = device.id
     if (failure) {
-      clock.status = { type: 'error', text: errorMessage(failure) }
-      log(`${clockName(clock)}: ${errorMessage(failure)}`)
+      const message = errorMessage(failure)
+      clock.status = { type: 'error', ...message }
+      log(message, clock)
     } else {
       applyReading(clock, reading)
-      clock.status = { type: 'ok', text: `Connected at ${formatWhen(Date.now())}` }
-      log(`${clockName(clock)}: connected.`)
+      clock.status = { type: 'ok', key: 'connected_at', at: Date.now() }
+      log({ key: 'connected' }, clock)
     }
   }
 
   async function removeClock(clock) {
     clocks = clocks.filter((c) => c !== clock)
-    log(`Removed ${clockName(clock)}.`)
+    log({ key: 'removed', values: { name: clockName(clock) } })
     try {
       // Revoke the site's access so the clock isn't remembered on the next visit.
       await clock.device?.forget?.()
@@ -204,18 +237,19 @@
   }
 
   /** Runs `action` on each clock in turn; one GATT connection at a time is the most reliable. */
-  async function runOn(targets, verb, action) {
+  async function runOn(targets, busyMessage, action) {
     busy = true
     try {
       for (const clock of targets) {
-        clock.status = { type: 'busy', text: `${verb}…` }
+        clock.status = { type: 'busy', key: busyMessage }
         try {
-          const text = await action(clock)
-          clock.status = { type: 'ok', text }
-          log(`${clockName(clock)}: ${text}`)
+          const message = await action(clock)
+          clock.status = { type: 'ok', ...message }
+          log(message, clock)
         } catch (error) {
-          clock.status = { type: 'error', text: errorMessage(error) }
-          log(`${clockName(clock)}: ${errorMessage(error)}`)
+          const message = errorMessage(error)
+          clock.status = { type: 'error', ...message }
+          log(message, clock)
         }
       }
     } finally {
@@ -225,51 +259,61 @@
 
   async function refresh(clock) {
     applyReading(clock, await readStatus(clock.device))
-    return `Read at ${formatWhen(Date.now())}`
+    return { key: 'read_at', at: clock.readAt }
   }
 
   async function syncTime(clock) {
     const displayOffset = await writeTime(clock.device, offsetMinutes)
     clock.reading = { ...clock.reading, displayOffset }
     clock.readAt = Date.now()
-    return `Time synced at ${formatWhen(Date.now())}`
+    return { key: 'synced_at', at: clock.readAt }
   }
 
   async function syncUnit(clock) {
     await writeUnit(clock.device, unit)
     clock.reading = { ...clock.reading, unit }
-    return `Unit set to ${unit === FAHRENHEIT ? '°F' : '°C'}`
+    return { key: 'unit_set', values: { unit: unit === FAHRENHEIT ? '°F' : '°C' } }
   }
 </script>
+
+<svelte:head>
+  <title>{t('title')}</title>
+  <meta name="description" content={t('description')} />
+</svelte:head>
 
 <main>
   <header class="app-header">
     <!-- Relative path from public/: an imported asset would be prerendered with an absolute URL. -->
-    <img class="thumb" src="./lywsd02.webp" alt="Xiaomi LYWSD02 clock" width="64" height="64" />
+    <img class="thumb" src="./lywsd02.webp" alt={t('device_image')} width="64" height="64" />
     <div>
-      <h1>Clock sync</h1>
-      <p class="muted">Time, time zone and units for Xiaomi LYWSD02 &amp; LYWSD02MMC clocks</p>
+      <h1>{t('heading')}</h1>
+      <p class="muted">{t('subtitle')}</p>
     </div>
+    <select class="language-picker" aria-label={t('language')} value={locale} onchange={changeLocale}>
+      {#each locales as { code, label } (code)}
+        <option value={code} lang={code}>{label}</option>
+      {/each}
+    </select>
   </header>
 
   {#if !supported}
     <p class="banner warning">
       <Icon name="alert" />
-      Web Bluetooth isn't available in this browser. Use Chrome or Edge on desktop or Android.
+      {t('unsupported')}
     </p>
   {/if}
 
   <section>
     <div class="section-head">
-      <h2>Clocks</h2>
+      <h2>{t('clocks')}</h2>
       {#if clocks.length > 0}
         <button
           class="ghost"
           disabled={!supported || busy || selectedClocks.length === 0}
-          onclick={() => runOn(selectedClocks, 'Reading', refresh)}
+          onclick={() => runOn(selectedClocks, 'reading', refresh)}
         >
           <Icon name="refresh" size={14} />
-          Refresh
+          {t('refresh')}
         </button>
       {/if}
     </div>
@@ -278,14 +322,13 @@
       {#if clocks.length === 0}
         <div class="empty">
           <div class="empty-icon"><Icon name="bluetooth" size={22} /></div>
-          <p><strong>No clocks yet</strong></p>
-          <p class="muted">Add each of your clocks once. The browser only lets you pick one at a time.</p>
+          <p><strong>{t('empty_clocks')}</strong></p>
+          <p class="muted">{t('add_clock_hint')}</p>
         </div>
       {:else}
         {#if hasDisconnected && !busy}
           <p class="notice">
-            After a reload, the browser needs you to pick each clock again: press <strong>Reconnect</strong> and choose it
-            from the list.
+            {t('reconnect_notice')}
           </p>
         {/if}
         <ul class="clocks">
@@ -297,32 +340,32 @@
                 type="checkbox"
                 bind:checked={clock.selected}
                 disabled={!clock.device}
-                aria-label="Include {clockName(clock)}"
+                aria-label={t('include_clock', { name: clockName(clock) })}
               />
               <div class="clock-title">
                 <input
                   class="nickname"
                   bind:value={clock.nickname}
-                  placeholder="Clock {clock.number}"
-                  aria-label="Name of {clockName(clock)}"
-                  title="Click to rename"
+                  placeholder={t('clock_name', { number: clock.number })}
+                  aria-label={t('rename_clock', { name: clockName(clock) })}
+                  title={t('rename_hint')}
                   maxlength="40"
                 />
                 {#if clock.macSuffix}
-                  <span class="mac" title="End of the clock's Bluetooth MAC address">…{clock.macSuffix}</span>
+                  <span class="mac" title={t('mac_suffix')}>…{clock.macSuffix}</span>
                 {/if}
               </div>
 
               <div class="clock-actions">
                 {#if !clock.device}
-                  <button class="chip" disabled={!supported || busy} onclick={() => pickClock(clock)}>Reconnect</button>
+                  <button class="chip" disabled={!supported || busy} onclick={() => pickClock(clock)}>{t('reconnect')}</button>
                 {/if}
                 <button
                   class="icon-button"
                   disabled={busy}
                   onclick={() => removeClock(clock)}
-                  aria-label="Remove {clockName(clock)}"
-                  title="Remove"
+                  aria-label={t('remove_clock', { name: clockName(clock) })}
+                  title={t('remove')}
                 >
                   <Icon name="trash" size={18} />
                 </button>
@@ -353,11 +396,11 @@
                   {#if clock.status}
                     <span class="status {clock.status.type}">
                       {#if clock.status.type === 'busy'}<span class="spinner"></span>{/if}
-                      {clock.status.text}
+                      {formatMessage(clock.status)}
                     </span>
                   {:else if !clock.device}
                     <span class="status">
-                      Not connected{clock.readAt ? ` · last read ${formatWhen(clock.readAt)}` : ''}
+                      {clock.readAt ? t('disconnected_at', { time: formatWhen(clock.readAt) }) : t('disconnected')}
                     </span>
                   {/if}
                 </div>
@@ -370,10 +413,10 @@
       <div class="card-footer">
         <button class="secondary" disabled={!supported || busy} onclick={() => pickClock()}>
           <Icon name="plus" />
-          Add clock
+          {t('add_clock')}
         </button>
         {#if connecting}
-          <span class="status busy"><span class="spinner"></span>Connecting…</span>
+          <span class="status busy"><span class="spinner"></span>{t('connecting')}</span>
         {/if}
       </div>
     </div>
@@ -382,62 +425,49 @@
       <summary>
         <span class="disclosure-icon"><Icon name="help" size={18} /></span>
         <span class="disclosure-label">
-          Troubleshooting
-          <span class="muted small">Missing clocks, Mi Home, factory reset</span>
+          {t('troubleshooting')}
+          <span class="muted small">{t('troubleshooting_summary')}</span>
         </span>
         <span class="chevron"><Icon name="chevron" size={18} /></span>
       </summary>
       <div class="tips">
         <div class="tip">
-          <h3>Not in the list?</h3>
-          <p>The browser's list only shows LYWSD02 clocks. If yours is missing, pick it from all nearby devices.</p>
+          <h3>{t('missing_heading')}</h3>
+          <p>{t('missing_help')}</p>
           <button class="secondary compact" disabled={!supported || busy} onclick={() => pickClock(null, true)}>
             <Icon name="bluetooth" />
-            Show all Bluetooth devices
+            {t('show_all')}
           </button>
         </div>
         <div class="tip">
-          <h3>Connected to something else?</h3>
-          <p>
-            Close the Mi Home / Xiaomi Home app and disconnect the clock from phones, hubs or Home Assistant. A clock
-            that's connected elsewhere stops showing up.
-          </p>
+          <h3>{t('connected_elsewhere_heading')}</h3>
+          <p>{t('connected_elsewhere_help')}</p>
         </div>
         <div class="tip">
-          <h3>Out of range?</h3>
-          <p>Move closer to the clock and check its battery.</p>
+          <h3>{t('range_heading')}</h3>
+          <p>{t('range_help')}</p>
         </div>
         <div class="tip">
-          <h3>Set up in Mi Home?</h3>
-          <p>
-            That works too, but the clock doesn't broadcast its name, so it shows up as "Unknown or unsupported
-            device".
-          </p>
+          <h3>{t('mi_home_heading')}</h3>
+          <p>{t('mi_home_help')}</p>
         </div>
         <div class="tip">
-          <h3>Addresses don't match on a Mac?</h3>
-          <p>
-            Chrome on macOS makes up the addresses in its device list. The MAC shown here (and in Mi Home) is the real
-            one.
-          </p>
+          <h3>{t('mac_heading')}</h3>
+          <p>{t('mac_help')}</p>
         </div>
         <div class="tip">
-          <h3>Still stuck?</h3>
-          <p>
-            Factory reset the clock: remove the back cover and, while it's running, connect the
-            <strong>Reset</strong> and <strong>Gnd</strong> metal points next to a battery with something metal (e.g. a
-            paperclip) for more than 7 seconds. Delete it in Mi Home if it was set up there, then add it here again.
-          </p>
+          <h3>{t('reset_heading')}</h3>
+          <p>{t('reset_help')}</p>
         </div>
       </div>
     </details>
   </section>
 
   <section>
-    <h2>Time</h2>
+    <h2>{t('time')}</h2>
     <div class="card padded">
       <div class="preview">
-        <span class="muted small">Clocks will show</span>
+        <span class="muted small">{t('preview')}</span>
         <span class="preview-time">{clockTime}</span>
         <!-- Non-breaking space keeps the line height until the time zone is known. -->
         <span class="muted small">
@@ -447,16 +477,16 @@
 
       <label class="setting">
         <span>
-          <span class="setting-label">Use this device's time zone</span>
+          <span class="setting-label">{t('use_local_timezone')}</span>
           <span class="muted small">{localTimeZone?.replaceAll('_', ' ') ?? ' '}</span>
         </span>
         <input class="switch" type="checkbox" role="switch" bind:checked={useLocalZone} />
       </label>
 
       {#if !useLocalZone}
-        <select bind:value={chosenZone} aria-label="Time zone">
+        <select bind:value={chosenZone} aria-label={t('timezone')}>
           {#each timeZoneGroups as group (group.region)}
-            <optgroup label={group.region}>
+            <optgroup label={t(`region.${group.region}`, { defaultValue: group.region })}>
               {#each group.zones as zone (zone.id)}
                 <option value={zone.id}>{zone.label}</option>
               {/each}
@@ -468,32 +498,32 @@
       <button
         class="primary"
         disabled={!supported || busy || selectedClocks.length === 0}
-        onclick={() => runOn(selectedClocks, 'Syncing time', syncTime)}
+        onclick={() => runOn(selectedClocks, 'syncing_time', syncTime)}
       >
-        Sync time on {clocksLabel}
+        {t('sync_time', { count: selectedClocks.length })}
       </button>
     </div>
   </section>
 
   <section>
-    <h2>Temperature unit</h2>
+    <h2>{t('temperature_unit')}</h2>
     <div class="card padded">
-      <div class="segmented" role="radiogroup" aria-label="Temperature unit">
+      <div class="segmented" role="radiogroup" aria-label={t('temperature_unit')}>
         <label>
           <input type="radio" bind:group={unit} value={CELSIUS} />
-          <span>°C Celsius</span>
+          <span>{t('celsius')}</span>
         </label>
         <label>
           <input type="radio" bind:group={unit} value={FAHRENHEIT} />
-          <span>°F Fahrenheit</span>
+          <span>{t('fahrenheit')}</span>
         </label>
       </div>
       <button
         class="secondary"
         disabled={!supported || busy || selectedClocks.length === 0}
-        onclick={() => runOn(selectedClocks, 'Setting unit', syncUnit)}
+        onclick={() => runOn(selectedClocks, 'setting_unit', syncUnit)}
       >
-        Set unit on {clocksLabel}
+        {t('set_unit', { count: selectedClocks.length })}
       </button>
     </div>
   </section>
@@ -502,36 +532,35 @@
     <summary>
       <span class="disclosure-icon"><Icon name="list" size={18} /></span>
       <span class="disclosure-label">
-        Activity log
-        <span class="muted small">{logs.length ? `${logs.length} entr${logs.length === 1 ? 'y' : 'ies'}` : 'Nothing yet'}</span>
+        {t('activity_log')}
+        <span class="muted small">{t('activity_count', { count: logs.length })}</span>
       </span>
       <span class="chevron"><Icon name="chevron" size={18} /></span>
     </summary>
     <div class="console" {@attach followLog} aria-live="polite">
       {#each logs as entry, i (i)}
-        <div><span class="muted">{entry.time}</span> {entry.message}</div>
+        <div><span class="muted">{new Date(entry.timestamp).toLocaleTimeString(locale)}</span> {formatMessage(entry)}</div>
       {:else}
-        <div class="muted">Nothing yet.</div>
+        <div class="muted">{t('empty_log')}</div>
       {/each}
     </div>
   </details>
 
   <footer>
     <p>
-      Inspired by the original
-      <a href="https://saso5.github.io/LYWSD02-clock-sync/" target="_blank" rel="noopener">LYWSD02 Clock sync</a>. Based
-      on code snippets from
+      {t('inspired_by')}:
+      <a href="https://saso5.github.io/LYWSD02-clock-sync/" target="_blank" rel="noopener">LYWSD02 Clock sync</a>.
+      {t('based_on')}:
       <a href="https://web.dev/bluetooth/" target="_blank" rel="noopener">web.dev</a>,
-      <a href="https://github.com/h4/lywsd02/blob/master/lywsd02/client.py" target="_blank" rel="noopener">lywsd02</a>
-      and
+      <a href="https://github.com/h4/lywsd02/blob/master/lywsd02/client.py" target="_blank" rel="noopener">lywsd02</a>,
       <a href="https://github.com/muro-dot/lywsd02-ble-android-app" target="_blank" rel="noopener">lywsd02-ble-android-app</a>.
-      Special thanks to
-      <a href="https://github.com/dearmash" target="_blank" rel="noopener">Harold De Armas</a> for adding C/F support and
+      {t('thanks_to')}:
+      <a href="https://github.com/dearmash" target="_blank" rel="noopener">Harold De Armas</a> ({t('thanks_cf')}),
       <a href="https://www.linkedin.com/in/mitjapugelj" target="_blank" rel="noopener">Mitja Pugelj</a>.
     </p>
-    <p>For connection issues, open <code>chrome://bluetooth-internals/#devices/</code> in Chrome.</p>
+    <p>{t('chrome_diagnostics')} <code>chrome://bluetooth-internals/#devices/</code></p>
     <p>
-      <a href="https://github.com/khromov/mi-LYWSD02-clock-sync-ui" target="_blank" rel="noopener">Source on GitHub</a>
+      <a href="https://github.com/khromov/mi-LYWSD02-clock-sync-ui" target="_blank" rel="noopener">{t('source')}</a>
     </p>
   </footer>
 </main>
