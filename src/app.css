@@ -99,7 +99,8 @@ code {
 /* Header */
 
 .app-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 14px;
   margin-bottom: 28px;
@@ -621,6 +622,22 @@ select {
   background: var(--fill);
   border: none;
   border-radius: 12px;
+}
+
+.language-picker {
+  width: auto;
+  min-height: 40px;
+}
+
+@media (max-width: 540px) {
+  .app-header {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .language-picker {
+    grid-column: 2;
+    justify-self: start;
+  }
 }
 
 /* Temperature unit */

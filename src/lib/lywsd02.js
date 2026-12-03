@@ -76,10 +76,17 @@ function decodeDisplayOffset(view) {
   return Math.round(view.getUint32(0, true) + zone * 3600 - Date.now() / 1000)
 }
 
-function withTimeout(promise, ms, message) {
+export class ClockTimeoutError extends Error {
+  constructor(messageKey) {
+    super(messageKey)
+    this.messageKey = messageKey
+  }
+}
+
+function withTimeout(promise, ms, messageKey) {
   let timer
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms)
+    timer = setTimeout(() => reject(new ClockTimeoutError(messageKey)), ms)
   })
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
@@ -89,7 +96,7 @@ async function waitForAdvertisement(device) {
   try {
     const seen = new Promise((resolve) => device.addEventListener('advertisementreceived', resolve, { once: true }))
     await device.watchAdvertisements({ signal: controller.signal })
-    await withTimeout(seen, ADVERTISEMENT_TIMEOUT_MS, 'Clock not found. Is it in range?')
+    await withTimeout(seen, ADVERTISEMENT_TIMEOUT_MS, 'clock_not_found')
   } finally {
     controller.abort()
   }
@@ -97,7 +104,7 @@ async function waitForAdvertisement(device) {
 
 async function connect(device) {
   const attempt = () =>
-    withTimeout(device.gatt.connect(), CONNECT_TIMEOUT_MS, 'Timed out connecting. Is the clock in range?')
+    withTimeout(device.gatt.connect(), CONNECT_TIMEOUT_MS, 'connect_timeout')
   try {
     return await attempt()
   } catch (error) {
@@ -133,7 +140,7 @@ async function readSensor(service) {
     })
   })
   await characteristic.startNotifications()
-  const view = await withTimeout(notification, SENSOR_TIMEOUT_MS, 'No temperature reading received.')
+  const view = await withTimeout(notification, SENSOR_TIMEOUT_MS, 'sensor_timeout')
   return { temperature: view.getInt16(0, true) / 100, humidity: view.getUint8(2) }
 }
 
